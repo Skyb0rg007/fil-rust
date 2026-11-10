@@ -1,8 +1,10 @@
-//! The `sscanf` family: the input is a copy of the string, up to its
-//! terminator, which has to be in the object; numbers go through the host's
-//! parsers on copies bounded by the field width; every result is stored
-//! through a checked pointer, so a `%s` too long for its buffer traps as the
-//! store would.
+//! The `scanf` family: the input is a copy of the string, up to its
+//! terminator, which has to be in the object, or what's read from the stream;
+//! numbers go through the host's parsers on copies bounded by the field width.
+//! Scanning finds every value first, then each is stored through a checked
+//! pointer, so a `%s` too long for its buffer traps as the store would. A
+//! stream is scanned exited, under its lock, and what was read past the last
+//! match goes back to it.
 
 use std::ffi::{CString, c_char, c_int};
 
@@ -13,7 +15,7 @@ use crate::view;
 use super::varargs::Arguments;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Length {
+pub(crate) enum Length {
     None,
     Char,
     Short,
@@ -31,13 +33,42 @@ enum Stop {
     Matching,
 }
 
-struct Scanner<'a> {
-    input: &'a [u8],
+/// Where scanning reads from: a copy of a string, or bytes pulled from a
+/// stream as they're needed.
+pub(crate) struct Scanner<'a> {
+    input: Vec<u8>,
     at: usize,
+    more: Option<&'a mut dyn FnMut() -> Option<u8>>,
 }
 
-impl Scanner<'_> {
-    fn peek(&self) -> Option<u8> {
+impl<'a> Scanner<'a> {
+    pub fn of(input: Vec<u8>) -> Scanner<'a> {
+        Scanner { input, at: 0, more: None }
+    }
+
+    pub fn streaming(more: &'a mut dyn FnMut() -> Option<u8>) -> Scanner<'a> {
+        Scanner { input: Vec::new(), at: 0, more: Some(more) }
+    }
+
+    /// What was read but not consumed.
+    pub fn rest(self) -> Vec<u8> {
+        self.input[self.at..].to_vec()
+    }
+
+    fn pull(&mut self) -> bool {
+        match self.more.as_mut().and_then(|more| more()) {
+            Some(byte) => {
+                self.input.push(byte);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        if self.at == self.input.len() && !self.pull() {
+            return None;
+        }
         self.input.get(self.at).copied()
     }
 
@@ -48,9 +79,20 @@ impl Scanner<'_> {
     }
 
     /// Up to `width` bytes from here, as a terminated copy for a host parser.
-    fn field(&self, width: usize) -> CString {
+    /// From a stream, it reads ahead only bytes a number can hold.
+    fn field(&mut self, width: usize) -> CString {
+        let number = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.');
+        if self.more.is_some() && self.input[self.at..].iter().all(number) {
+            while self.input.len() - self.at < width.min(4096) && self.pull() {
+                if !number(self.input.last().unwrap()) {
+                    break;
+                }
+            }
+        }
         let end = self.input.len().min(self.at.saturating_add(width));
-        CString::new(&self.input[self.at..end]).unwrap()
+        let field = &self.input[self.at..end];
+        let field = &field[..field.iter().position(|&byte| byte == 0).unwrap_or(field.len())];
+        CString::new(field).unwrap()
     }
 }
 
@@ -110,10 +152,19 @@ fn store_float(target: Ptr, length: Length, value: f64) {
     }
 }
 
-/// Scans `input` by `format`, storing through pointers from `arguments`.
-/// Returns how many it stored, or `EOF` if the input ran out first.
-pub unsafe fn scan(thread: *mut Thread, input: &[u8], format: &[u8], mut arguments: Arguments) -> c_int {
-    let mut scanner = Scanner { input, at: 0 };
+/// A value scanning found, to store through the next pointer argument.
+pub(crate) enum Found {
+    Integer(Length, u64),
+    Pointer(u64),
+    Float(Length, f64),
+    /// Bytes, into a wide string if `wide`, terminated if `terminate`.
+    Text { bytes: Vec<u8>, wide: bool, terminate: bool },
+}
+
+/// Scans by `format`. Returns the values to store, in order, and what the
+/// call returns: how many there are, or `EOF` if the input ran out first.
+pub(crate) fn parse(scanner: &mut Scanner, format: &[u8]) -> (Vec<Found>, c_int) {
+    let mut found = Vec::new();
     let mut stored = 0;
     let mut converted_any = false;
     let mut at = 0;
@@ -172,12 +223,10 @@ pub unsafe fn scan(thread: *mut Thread, input: &[u8], format: &[u8], mut argumen
             }
             let Some(&conversion) = format.get(at) else { return Err(Stop::Matching) };
             at += 1;
-            let mut target = || if suppress { Ptr::NULL } else { unsafe { arguments.pointer(thread) } };
             match conversion {
                 b'n' => {
-                    let target = target();
                     if !suppress {
-                        store_integer(target, length, scanner.at as u64);
+                        found.push(Found::Integer(length, scanner.at as u64));
                     }
                 }
                 b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'p' | b'b' => {
@@ -207,13 +256,8 @@ pub unsafe fn scan(thread: *mut Thread, input: &[u8], format: &[u8], mut argumen
                     }
                     scanner.at += consumed;
                     converted_any = true;
-                    let target = target();
                     if !suppress {
-                        if conversion == b'p' {
-                            unsafe { crate::ptrs::store(thread, target, Ptr { ptr: value as *mut u8, lower: std::ptr::null_mut() }) };
-                        } else {
-                            store_integer(target, length, value);
-                        }
+                        found.push(if conversion == b'p' { Found::Pointer(value) } else { Found::Integer(length, value) });
                         stored += 1;
                     }
                 }
@@ -231,9 +275,8 @@ pub unsafe fn scan(thread: *mut Thread, input: &[u8], format: &[u8], mut argumen
                     }
                     scanner.at += consumed;
                     converted_any = true;
-                    let target = target();
                     if !suppress {
-                        store_float(target, length, value);
+                        found.push(Found::Float(length, value));
                         stored += 1;
                     }
                 }
@@ -259,27 +302,13 @@ pub unsafe fn scan(thread: *mut Thread, input: &[u8], format: &[u8], mut argumen
                         }
                         scanner.at += 1;
                     }
-                    let taken = &input[start..scanner.at];
+                    let taken = scanner.input[start..scanner.at].to_vec();
                     if taken.is_empty() || conversion == b'c' && taken.len() < width {
                         return Err(if scanner.peek().is_none() { Stop::Input } else { Stop::Matching });
                     }
                     converted_any = true;
-                    let target = target();
                     if !suppress {
-                        let mut bytes = taken.to_vec();
-                        if length == Length::Long {
-                            // Into a wide string, a character for each byte.
-                            let mut units: Vec<u8> = bytes.iter().flat_map(|&byte| (byte as u32).to_le_bytes()).collect();
-                            if conversion != b'c' {
-                                units.extend_from_slice(&[0; 4]);
-                            }
-                            view::write(target, &units);
-                        } else {
-                            if conversion != b'c' {
-                                bytes.push(0);
-                            }
-                            view::write(target, &bytes);
-                        }
+                        found.push(Found::Text { bytes: taken, wide: length == Length::Long, terminate: conversion != b'c' });
                         stored += 1;
                     }
                 }
@@ -288,15 +317,45 @@ pub unsafe fn scan(thread: *mut Thread, input: &[u8], format: &[u8], mut argumen
         }
         Ok(())
     })();
-    match result {
+    let result = match result {
         Err(Stop::Input) if stored == 0 && !converted_any => libc::EOF,
         _ => stored,
+    };
+    (found, result)
+}
+
+/// Stores what `parse` found through pointers from `arguments`.
+pub(crate) unsafe fn store(thread: *mut Thread, found: Vec<Found>, mut arguments: Arguments) {
+    for value in found {
+        let target = unsafe { arguments.pointer(thread) };
+        match value {
+            Found::Integer(length, value) => store_integer(target, length, value),
+            Found::Pointer(value) => unsafe { crate::ptrs::store(thread, target, Ptr { ptr: value as *mut u8, lower: std::ptr::null_mut() }) },
+            Found::Float(length, value) => store_float(target, length, value),
+            Found::Text { mut bytes, wide, terminate } => {
+                if wide {
+                    // Into a wide string, a character for each byte.
+                    let mut units: Vec<u8> = bytes.iter().flat_map(|&byte| (byte as u32).to_le_bytes()).collect();
+                    if terminate {
+                        units.extend_from_slice(&[0; 4]);
+                    }
+                    view::write(target, &units);
+                } else {
+                    if terminate {
+                        bytes.push(0);
+                    }
+                    view::write(target, &bytes);
+                }
+            }
+        }
     }
 }
 
 unsafe fn scan_string(thread: *mut Thread, input: Ptr, format: Ptr, arguments: Arguments) -> c_int {
     let (input, format) = (view::c_string(input), view::c_string(format));
-    unsafe { scan(thread, &input, &format, arguments) }
+    let (found, result) = parse(&mut Scanner::of(input), &format);
+    unsafe { store(thread, found, arguments) };
+    result
 }
 
 natives! {

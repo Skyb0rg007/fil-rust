@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod basic;
+pub mod differential;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

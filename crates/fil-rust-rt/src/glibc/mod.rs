@@ -18,16 +18,28 @@ mod dir;
 mod env;
 mod error;
 mod formatting;
+mod getopt;
+mod iconv;
+mod intl;
 mod locale;
+mod misc;
 pub(crate) mod math;
+mod messages;
+mod netdb;
+mod obstack;
+mod patterns;
 pub(crate) mod pthread;
-mod scanf;
+mod records;
+pub(crate) mod scanf;
 mod stdio;
 mod stdlib;
 mod signal;
+mod spawn;
 mod string;
+mod terminal;
 mod time;
 mod unistd;
+mod users;
 mod varargs;
 pub(crate) mod wide;
 
@@ -47,19 +59,21 @@ pub struct ThreadState {
     pub(crate) keys: Vec<(u64, Ptr)>,
     /// What `uselocale` set, or null for the global locale.
     pub(crate) locale: Ptr,
+    /// The thread's `h_errno`, made the first time it's needed.
+    pub(crate) h_errno: Option<std::ptr::NonNull<Object>>,
 }
 
 impl Default for ThreadState {
     fn default() -> Self {
-        ThreadState { errno: None, dlerror: Ptr::NULL, strtok: Ptr::NULL, keys: Vec::new(), locale: Ptr::NULL }
+        ThreadState { errno: None, dlerror: Ptr::NULL, strtok: Ptr::NULL, keys: Vec::new(), locale: Ptr::NULL, h_errno: None }
     }
 }
 
 impl ThreadState {
     /// Calls `visit` on every object here.
     pub fn for_each_object(&self, mut visit: impl FnMut(*mut Object)) {
-        if let Some(errno) = self.errno {
-            visit(errno.as_ptr());
+        for object in [self.errno, self.h_errno].into_iter().flatten() {
+            visit(object.as_ptr());
         }
         visit(self.dlerror.object());
         visit(self.strtok.object());
@@ -123,6 +137,19 @@ pub(crate) unsafe fn interned(me: *mut Thread, bytes: &[u8]) -> Ptr {
     copy
 }
 
+/// The storage behind a libc variable or static buffer, `size` zeroed bytes
+/// made the first time and kept for good.
+pub(crate) unsafe fn static_storage(me: *mut Thread, cell: &'static std::sync::Mutex<Option<(usize, usize)>>, size: usize) -> Ptr {
+    let mut made = unsafe { thread::lock_entered(me, cell) };
+    let (ptr, lower) = *made.get_or_insert_with(|| unsafe {
+        let object = object::allocate(me, size, 0);
+        crate::globals::keep(object);
+        let ptr = Ptr::for_object(object);
+        (ptr.ptr as usize, ptr.lower as usize)
+    });
+    Ptr { ptr: ptr as *mut u8, lower: lower as *mut u8 }
+}
+
 /// Calls `visit` on every object the libc's global state holds.
 pub fn for_each_root(mut visit: impl FnMut(*mut Object)) {
     env::for_each_root(&mut visit);
@@ -130,6 +157,9 @@ pub fn for_each_root(mut visit: impl FnMut(*mut Object)) {
     stdio::for_each_root(&mut visit);
     dir::for_each_root(&mut visit);
     pthread::for_each_root(&mut visit);
+    patterns::for_each_root(&mut visit);
+    iconv::for_each_root(&mut visit);
+    spawn::for_each_root(&mut visit);
 }
 
 /// A thread Fil-C created is about to finish, its start function having
@@ -146,6 +176,7 @@ pub(crate) unsafe fn flush_all(me: *mut Thread) {
 /// Stub slots for every native here, keyed by symbol.
 pub fn table() -> Vec<(&'static str, *const ())> {
     let mut table = errno::table();
+    table.extend(errno::aliases());
     table.extend(string::table());
     table.extend(string::aliases());
     table.extend(ctype::table());
@@ -174,8 +205,72 @@ pub fn table() -> Vec<(&'static str, *const ())> {
     table.extend(wide::aliases());
     table.extend(scanf::table());
     table.extend(scanf::aliases());
+    table.extend(users::table());
+    table.extend(users::aliases());
+    table.extend(netdb::table());
+    table.extend(netdb::aliases());
+    table.extend(getopt::table());
+    table.extend(getopt::aliases());
+    table.extend(intl::table());
+    table.extend(intl::aliases());
+    table.extend(terminal::table());
+    table.extend(terminal::aliases());
+    table.extend(patterns::table());
+    table.extend(iconv::table());
+    table.extend(spawn::table());
+    table.extend(spawn::aliases());
+    table.extend(misc::table());
+    table.extend(misc::aliases());
+    table.extend(messages::table());
+    table.extend(messages::aliases());
+    table.extend(obstack::table());
+    table.extend(obstack::aliases());
+    let by_name: std::collections::HashMap<&str, *const ()> = table.iter().copied().collect();
+    for &(alias, target) in FORWARDS {
+        let getter = by_name.get(target).unwrap_or_else(|| panic!("{alias} forwards to {target}, which isn't here"));
+        table.push((alias, *getter));
+    }
     table
 }
+
+macro_rules! forwards {
+    ($($alias:literal => $target:literal),* $(,)?) => {
+        &[$((concat!("pizlonated_", $alias), concat!("pizlonated_", $target))),*]
+    };
+}
+
+/// Functions that are others with arguments added at the end, which they
+/// ignore: `_FORTIFY_SOURCE`'s checks of a buffer's size as the compiler
+/// knew it, which the access checks make moot, and the like.
+const FORWARDS: &[(&str, &str)] = forwards! {
+    "__read_chk" => "read",
+    "__pread_chk" => "pread",
+    "__pread64_chk" => "pread64",
+    "__readlink_chk" => "readlink",
+    "__readlinkat_chk" => "readlinkat",
+    "__getcwd_chk" => "getcwd",
+    "__gethostname_chk" => "gethostname",
+    "__getdomainname_chk" => "getdomainname",
+    "__getgroups_chk" => "getgroups",
+    "__realpath_chk" => "realpath",
+    "__inet_ntop_chk" => "inet_ntop",
+    "__inet_pton_chk" => "inet_pton",
+    "__poll_chk" => "poll",
+    "__ppoll_chk" => "ppoll",
+    "__ttyname_r_chk" => "ttyname_r",
+    "__getlogin_r_chk" => "getlogin_r",
+    "__confstr_chk" => "confstr",
+    // Only made when there's no mode to pass.
+    "__open_2" => "open",
+    "__open64_2" => "open64",
+    "__openat_2" => "openat",
+    "__openat64_2" => "openat64",
+    // `wchar_t` is UTF-32.
+    "mbrtoc32" => "mbrtowc",
+    "c32rtomb" => "wcrtomb",
+    "glob64" => "glob",
+    "globfree64" => "globfree",
+};
 
 mod errno {
     use super::*;
@@ -189,4 +284,13 @@ crate::natives::natives! {
         std::mem::replace(&mut unsafe { thread::extra(thread) }.libc.dlerror, Ptr::NULL)
     }
 }
+
+    /// `errno` the variable, which is the thread's.
+    unsafe extern "C" fn variable(me: *mut Thread, _: *const Origin) -> Ptr {
+        Ptr::for_object(unsafe { errno_object(me) })
+    }
+
+    pub fn aliases() -> Vec<(&'static str, *const ())> {
+        vec![("pizlonated_errno", variable as *const ())]
+    }
 }

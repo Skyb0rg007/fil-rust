@@ -8,7 +8,9 @@ use std::ffi::{CString, c_int, c_long};
 use std::sync::Mutex;
 
 use crate::abi::*;
-use crate::natives::natives;
+use crate::natives::{Thrown, natives};
+
+use super::callbacks::{call_back, comparison, sort};
 use crate::object::{self, Access};
 use crate::glibc::set_errno;
 use crate::sys::plain;
@@ -101,6 +103,109 @@ unsafe fn next(me: *mut Thread, dir: Ptr, entry: Ptr) -> Result<bool, c_int> {
     }
 }
 
+/// Every entry of the directory at `path`, relative to `fd`, as `struct
+/// dirent`'s bytes.
+unsafe fn entries(me: *mut Thread, fd: c_int, path: Ptr) -> Result<Vec<Vec<u8>>, c_int> {
+    let path = unsafe { crate::sys::text(path) };
+    unsafe {
+        plain(me, || {
+            let opened = libc::openat(fd, path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
+            if opened < 0 {
+                return Err(*libc::__errno_location());
+            }
+            let host = libc::fdopendir(opened);
+            if host.is_null() {
+                let error = *libc::__errno_location();
+                libc::close(opened);
+                return Err(error);
+            }
+            let mut entries = Vec::new();
+            let result = loop {
+                *libc::__errno_location() = 0;
+                let found = libc::readdir64(host);
+                if found.is_null() {
+                    break match *libc::__errno_location() {
+                        0 => Ok(()),
+                        error => Err(error),
+                    };
+                }
+                let found = &*found;
+                let name = std::ffi::CStr::from_ptr(found.d_name.as_ptr()).to_bytes();
+                let mut bytes = Vec::with_capacity(ENTRY_SIZE);
+                bytes.extend_from_slice(&found.d_ino.to_le_bytes());
+                bytes.extend_from_slice(&found.d_off.to_le_bytes());
+                bytes.extend_from_slice(&(ENTRY_SIZE as u16).to_le_bytes());
+                bytes.push(found.d_type);
+                bytes.extend_from_slice(name);
+                bytes.push(0);
+                entries.push(bytes);
+            };
+            libc::closedir(host);
+            result.map(|()| entries)
+        })
+    }
+}
+
+/// `scandir`: the entries `filter` keeps, each in an object of its own,
+/// sorted by `compare`, in a new array stored at `list`.
+unsafe fn scan(me: *mut Thread, fd: c_int, path: Ptr, list: Ptr, filter: Ptr, compare: Ptr) -> Thrown<c_int> {
+    object::check_access(list, WORD_SIZE, Access::Write);
+    let entries = match unsafe { entries(me, fd, path) } {
+        Ok(entries) => entries,
+        Err(error) => {
+            unsafe { set_errno(me, error) };
+            return Thrown::Value(-1);
+        }
+    };
+    let mut kept = Vec::new();
+    for bytes in entries {
+        let entry = unsafe {
+            let object = object::allocate(me, ENTRY_SIZE, 0);
+            thread::track(me, object);
+            Ptr::for_object(object)
+        };
+        view::write(entry, &bytes);
+        if !filter.ptr.is_null() {
+            match unsafe { call_back(me, filter, &[entry]) } {
+                Some(result) if result.ptr as usize as c_int == 0 => {
+                    unsafe { object::free(entry) };
+                    continue;
+                }
+                Some(_) => {}
+                None => return Thrown::Exception,
+            }
+        }
+        kept.push(entry);
+    }
+    let array = unsafe {
+        let object = object::allocate(me, (kept.len() * WORD_SIZE).max(1), 0);
+        thread::track(me, object);
+        Ptr::for_object(object)
+    };
+    for (index, &entry) in kept.iter().enumerate() {
+        unsafe { crate::ptrs::store(me, array.with_ptr(array.ptr.add(index * WORD_SIZE)), entry) };
+    }
+    if !compare.ptr.is_null() {
+        let sorted = unsafe { sort(me, array, kept.len(), WORD_SIZE, |a, b| call_back(me, compare, &[a, b]).map(comparison)) };
+        if sorted.is_none() {
+            return Thrown::Exception;
+        }
+    }
+    unsafe { crate::ptrs::store(me, list, array) };
+    Thrown::Value(kept.len() as c_int)
+}
+
+/// The name in the entry `*entry` points to.
+fn name_of(entry: Ptr) -> CString {
+    let entry = unsafe { crate::ptrs::load(entry) };
+    let name = view::c_string(entry.with_ptr(entry.ptr.wrapping_add(NAME)));
+    CString::new(name).unwrap()
+}
+
+unsafe extern "C" {
+    fn strverscmp(a: *const std::ffi::c_char, b: *const std::ffi::c_char) -> c_int;
+}
+
 natives! {
     fn opendir(thread: *mut Thread, path: Ptr) -> Ptr {
         let path = unsafe { CString::from_vec_unchecked(view::c_string(path)) };
@@ -162,10 +267,37 @@ natives! {
         let host = host(dir);
         unsafe { plain(thread, || libc::seekdir(host, position)) };
     }
+
+    fn scandir(thread: *mut Thread, path: Ptr, list: Ptr, filter: Ptr, compare: Ptr) -> Thrown<c_int> {
+        unsafe { scan(thread, libc::AT_FDCWD, path, list, filter, compare) }
+    }
+
+    fn scandirat(thread: *mut Thread, fd: c_int, path: Ptr, list: Ptr, filter: Ptr, compare: Ptr) -> Thrown<c_int> {
+        unsafe { scan(thread, fd, path, list, filter, compare) }
+    }
+
+    // In the C locale, where collating is comparing bytes.
+    fn alphasort(thread: *mut Thread, a: Ptr, b: Ptr) -> c_int {
+        let (a, b) = (name_of(a), name_of(b));
+        match a.as_bytes().cmp(b.as_bytes()) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }
+    }
+
+    fn versionsort(thread: *mut Thread, a: Ptr, b: Ptr) -> c_int {
+        let (a, b) = (name_of(a), name_of(b));
+        unsafe { strverscmp(a.as_ptr(), b.as_ptr()) }
+    }
 }
 
 pub fn aliases() -> Vec<(&'static str, *const ())> {
     vec![
+        ("pizlonated_scandir64", scandir::getter as *const ()),
+        ("pizlonated_scandirat64", scandirat::getter as *const ()),
+        ("pizlonated_alphasort64", alphasort::getter as *const ()),
+        ("pizlonated_versionsort64", versionsort::getter as *const ()),
         ("pizlonated_readdir64", readdir::getter as *const ()),
         ("pizlonated_readdir64_r", readdir_r::getter as *const ()),
         ("pizlonated___opendir", opendir::getter as *const ()),

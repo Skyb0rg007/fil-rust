@@ -86,7 +86,7 @@ macro_rules! integer_value {
     )*};
 }
 
-integer_value!(usize, u64, i64, c_int, u32);
+integer_value!(usize, u64, i64, c_int, u32, i16, u16);
 
 // Floating-point values take a word like integers do, in its low bytes.
 impl Value for f64 {

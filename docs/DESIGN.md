@@ -368,6 +368,13 @@ scans (`strlen`, `strto*`) are Rust over the view. Memory the host returns
 - **`dlopen` from Fil-C** runs the same library checks as `Runtime::load`;
   `dlsym` calls the `pizlonated_` getter; `dlclose` never unmaps, since
   collected objects may still point into the mapping.
+- **Handles.** What the libc hands out for the host's own resources (a
+  compiled `regex_t`, an `iconv_t`, a spawn's file actions, a `DIR *`) is an
+  object standing for it, found by identity in a table: a made-up, copied or
+  freed one traps, whatever its bytes say.
+- **Symbol versions.** Each version of a stand-in's symbol has its own slot,
+  so where glibc changed a function's meaning (the 2.42 termios speeds, which
+  are baud rates) the old version keeps the old meaning.
 - **What's missing** fails by name when called. The library still loads.
 
 ### Signals

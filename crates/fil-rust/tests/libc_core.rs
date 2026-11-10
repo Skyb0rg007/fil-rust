@@ -7,11 +7,9 @@
 
 mod common;
 
-use std::ffi::{CString, c_int, c_void};
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::OnceLock;
 
+use common::differential::{self, Host};
 use common::{fixture_with, flavor};
 use fil_rust::{Config, Flavor, Library, Runtime};
 
@@ -31,50 +29,14 @@ fn glibc() -> bool {
     flavor() == Flavor::Glibc
 }
 
-/// The fixture built for the host, loaded.
-fn host_library() -> *mut c_void {
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(FIXTURE);
-    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("libc_core_host.{}.so", std::process::id()));
-    let cc = ["FILC_TARGET_CC", "CC"].into_iter().find_map(|v| std::env::var(v).ok()).unwrap_or_else(|| "cc".into());
-    let status = Command::new(cc)
-        .args(["-shared", "-fPIC", "-O1", "-fno-builtin", "-w", "-o"])
-        .arg(&out)
-        .arg(&src)
-        // As a program would link it, so libm's functions bind to their
-        // current versions rather than the oldest.
-        .arg("-lm")
-        .status()
-        .unwrap();
-    assert!(status.success(), "compiling {FIXTURE} for the host failed");
-    let path = CString::new(out.to_str().unwrap()).unwrap();
-    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    assert!(!handle.is_null(), "loading the host build of {FIXTURE}");
-    std::fs::remove_file(&out).unwrap();
-    handle
-}
-
 fn host_transcript() -> String {
-    let handle = host_library();
-    let symbol = |name: &str| {
-        let name = CString::new(name).unwrap();
-        let address = unsafe { libc::dlsym(handle, name.as_ptr()) };
-        assert!(!address.is_null());
-        address
-    };
-    let length: extern "C" fn() -> usize = unsafe { std::mem::transmute(symbol("transcript_length")) };
-    let byte: extern "C" fn(usize) -> c_int = unsafe { std::mem::transmute(symbol("transcript_byte")) };
-    let bytes: Vec<u8> = (0..length()).map(|index| byte(index) as u8).collect();
-    String::from_utf8(bytes).unwrap()
+    // As a program would link it, so libm's functions bind to their current
+    // versions rather than the oldest.
+    Host::build(FIXTURE, &["-fno-builtin", "-lm"]).transcript()
 }
 
 fn fil_transcript() -> String {
-    let library = library();
-    let bytes: Vec<u8> = runtime().run(|fil| {
-        let length = library.function::<fn() -> usize>(fil, "transcript_length").unwrap().call(fil, ()).unwrap();
-        let byte = library.function::<fn(usize) -> i32>(fil, "transcript_byte").unwrap();
-        (0..length).map(|index| byte.call(fil, (index,)).unwrap() as u8).collect()
-    });
-    String::from_utf8(bytes).unwrap()
+    runtime().run(|fil| differential::fil_transcript(fil, library()))
 }
 
 #[test]
@@ -82,13 +44,7 @@ fn matches_the_host_libc() {
     if !glibc() {
         return;
     }
-    let (host, fil) = (host_transcript(), fil_transcript());
-    let lines = host.lines().count();
-    assert!(lines > 500, "a short transcript: {lines} lines");
-    for (number, (host, fil)) in host.lines().zip(fil.lines()).enumerate() {
-        assert_eq!(fil, host, "line {number} differs from the host's");
-    }
-    assert_eq!(fil.lines().count(), lines);
+    differential::assert_same(&host_transcript(), &fil_transcript(), 500);
 }
 
 #[test]
@@ -116,12 +72,7 @@ fn child() {
 /// Runs the fixture's `case` in a process of its own, which must fail saying
 /// `message`.
 fn fails(case: &str, message: &str) {
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command.args(["--exact", "child", "--nocapture", "--ignored", "--test-threads=1"]).env(CHILD, case);
-    let output = common::without_core_dumps(&mut command).output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{case} succeeded");
-    assert!(stderr.contains(message), "{case} failed some other way:\n{stderr}");
+    differential::fails(CHILD, case, message);
 }
 
 #[test]

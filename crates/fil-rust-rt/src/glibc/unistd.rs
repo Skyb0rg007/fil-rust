@@ -15,8 +15,8 @@ use crate::{calls, maps, net, process, view};
 
 /// `zsys_*` natives that glibc's function of the same name doesn't match:
 /// its `timer_t` is a pointer, `sched_yield` returns a value, `getcwd` may
-/// allocate, `sigaltstack` isn't supported, and `exit` runs glibc's own
-/// handlers.
+/// allocate, `sigaltstack` isn't supported, `exit` runs glibc's own
+/// handlers, and `syslog` is glibc's `klogctl`.
 const DIFFERENT: &[&str] = &[
     "sched_yield",
     "getcwd",
@@ -31,10 +31,12 @@ const DIFFERENT: &[&str] = &[
     "sigaltstack",
     "raise_without_exit",
     "raw_sched_getaffinity",
+    "syslog",
 ];
 
 /// glibc's other names for some of these: large-file twins, and the like.
 const RENAMES: &[(&str, &str)] = &[
+    ("klogctl", "zsys_syslog"),
     ("open64", "open"),
     ("openat64", "openat"),
     ("creat64", "creat"),
@@ -249,6 +251,11 @@ natives! {
     }
 
     fn recv(thread: *mut Thread, fd: c_int, buffer: Ptr, length: usize, flags: c_int) -> i64 {
+        let buffer = output::<libc::c_void>(buffer, length);
+        unsafe { sys(thread, || libc::recv(fd, buffer, length, flags)) as i64 }
+    }
+
+    fn __recv_chk(thread: *mut Thread, fd: c_int, buffer: Ptr, length: usize, known: usize, flags: c_int) -> i64 {
         let buffer = output::<libc::c_void>(buffer, length);
         unsafe { sys(thread, || libc::recv(fd, buffer, length, flags)) as i64 }
     }

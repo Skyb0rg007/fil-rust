@@ -241,10 +241,15 @@ fn stand_in_sources(list: &str) -> (String, String) {
     let w = &mut s;
     writeln!(w, "\t.section .note.GNU-stack,\"\",@progbits\n\t.text").unwrap();
     let mut defaults: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    // One slot for each version: the default's is named for the symbol, and
+    // the others for the symbol at their version, so a native can take an
+    // old version's place where its meaning differs.
+    let mut slots: Vec<(String, usize)> = Vec::new();
     for (index, export) in exports.iter().enumerate() {
-        writeln!(w, "\t.globl fr_i{index}\n\t.type fr_i{index},@function\n\t.p2align 4").unwrap();
-        writeln!(w, "fr_i{index}:\n\tjmpq *.Ltable+{}(%rip)\n\t.size fr_i{index}, .-fr_i{index}", index * 8).unwrap();
         for &(version, default) in &export.versions {
+            let slot = slots.len();
+            writeln!(w, "\t.globl fr_i{slot}\n\t.type fr_i{slot},@function\n\t.p2align 4").unwrap();
+            writeln!(w, "fr_i{slot}:\n\tjmpq *.Ltable+{}(%rip)\n\t.size fr_i{slot}, .-fr_i{slot}", slot * 8).unwrap();
             let alias = if default {
                 defaults.entry(version).or_default().push(export.name);
                 format!("fr_d{index}")
@@ -252,29 +257,33 @@ fn stand_in_sources(list: &str) -> (String, String) {
                 format!("fr_v{index}_{}", version.replace('.', "_"))
             };
             let at = if default { "@@" } else { "@" };
-            writeln!(w, "\t.globl {alias}\n\t.set {alias}, fr_i{index}").unwrap();
+            writeln!(w, "\t.globl {alias}\n\t.set {alias}, fr_i{slot}").unwrap();
             writeln!(w, "\t.symver {alias}, {}{at}{version}", export.name).unwrap();
+            let slot_kind = if export.data { ".Lmissing_data" } else { ".Lmissing_native" };
+            writeln!(w, ".Lmissing_{slot}:\n\tleaq .Lname_{index}(%rip), %rdx\n\tjmpq *{slot_kind}(%rip)").unwrap();
+            slots.push((if default { export.name.to_string() } else { format!("{}@{version}", export.name) }, index));
         }
-        let slot = if export.data { ".Lmissing_data" } else { ".Lmissing_native" };
-        writeln!(w, ".Lmissing_{index}:\n\tleaq .Lname_{index}(%rip), %rdx\n\tjmpq *{slot}(%rip)").unwrap();
     }
     writeln!(w, "\t.section .rodata").unwrap();
     for (index, export) in exports.iter().enumerate() {
         writeln!(w, ".Lname_{index}:\n\t.asciz \"{}\"", export.name).unwrap();
     }
+    for (slot, (name, _)) in slots.iter().enumerate() {
+        writeln!(w, ".Lslot_{slot}:\n\t.asciz \"{name}\"").unwrap();
+    }
     writeln!(w, "\t.data\n\t.p2align 3").unwrap();
     writeln!(w, "\t.globl fr_stub_table\n\t.type fr_stub_table,@object\nfr_stub_table:\n.Ltable:").unwrap();
-    for index in 0..exports.len() {
-        writeln!(w, "\t.quad .Lmissing_{index}").unwrap();
+    for slot in 0..slots.len() {
+        writeln!(w, "\t.quad .Lmissing_{slot}").unwrap();
     }
     writeln!(w, "\t.size fr_stub_table, .-fr_stub_table").unwrap();
     writeln!(w, "\t.globl fr_stub_names\n\t.type fr_stub_names,@object\nfr_stub_names:").unwrap();
-    for index in 0..exports.len() {
-        writeln!(w, "\t.quad .Lname_{index}").unwrap();
+    for slot in 0..slots.len() {
+        writeln!(w, "\t.quad .Lslot_{slot}").unwrap();
     }
     writeln!(w, "\t.size fr_stub_names, .-fr_stub_names").unwrap();
     writeln!(w, "\t.globl fr_stub_count\n\t.type fr_stub_count,@object").unwrap();
-    writeln!(w, "fr_stub_count:\n\t.quad {}\n\t.size fr_stub_count, 8", exports.len()).unwrap();
+    writeln!(w, "fr_stub_count:\n\t.quad {}\n\t.size fr_stub_count, 8", slots.len()).unwrap();
     for (symbol, label) in [("fr_stub_missing_native", ".Lmissing_native"), ("fr_stub_missing_data", ".Lmissing_data")] {
         writeln!(w, "\t.globl {symbol}\n\t.type {symbol},@object").unwrap();
         writeln!(w, "{symbol}:\n{label}:\n\t.quad 0\n\t.size {symbol}, 8").unwrap();

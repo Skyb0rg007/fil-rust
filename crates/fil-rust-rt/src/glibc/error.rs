@@ -9,7 +9,7 @@ use crate::view;
 
 use super::interned;
 
-fn error_text(number: c_int) -> Vec<u8> {
+pub(crate) fn error_text(number: c_int) -> Vec<u8> {
     let mut buffer = [0u8; 256];
     // The GNU one, which the libc crate's `strerror_r` is on glibc.
     unsafe extern "C" {
@@ -82,6 +82,28 @@ natives! {
             fn sigdescr_np(signal: c_int) -> *const std::ffi::c_char;
         }
         let text = unsafe { sigdescr_np(signal) };
+        if text.is_null() {
+            return Ptr::NULL;
+        }
+        unsafe { interned(thread, CStr::from_ptr(text).to_bytes()) }
+    }
+
+    fn strerrorname_np(thread: *mut Thread, number: c_int) -> Ptr {
+        unsafe extern "C" {
+            fn strerrorname_np(number: c_int) -> *const std::ffi::c_char;
+        }
+        let text = unsafe { strerrorname_np(number) };
+        if text.is_null() {
+            return Ptr::NULL;
+        }
+        unsafe { interned(thread, CStr::from_ptr(text).to_bytes()) }
+    }
+
+    fn sigabbrev_np(thread: *mut Thread, signal: c_int) -> Ptr {
+        unsafe extern "C" {
+            fn sigabbrev_np(signal: c_int) -> *const std::ffi::c_char;
+        }
+        let text = unsafe { sigabbrev_np(signal) };
         if text.is_null() {
             return Ptr::NULL;
         }

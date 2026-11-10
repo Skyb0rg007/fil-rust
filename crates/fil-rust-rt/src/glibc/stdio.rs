@@ -385,6 +385,14 @@ unsafe fn put(me: *mut Thread, file: Ptr, bytes: Vec<u8>) -> bool {
     unsafe { with(me, file, |state| state.write(&bytes)) }
 }
 
+/// Flushes stdout, then writes `bytes` to stderr, as `error` and `err` do.
+pub(crate) unsafe fn report(me: *mut Thread, bytes: Vec<u8>) {
+    unsafe {
+        with(me, standard_file(me, 1), |state| state.flush());
+        put(me, standard_file(me, 2), bytes);
+    }
+}
+
 unsafe fn get(me: *mut Thread, file: Ptr) -> c_int {
     unsafe { with(me, file, |state| state.read_byte()) }.map_or(EOF, c_int::from)
 }
@@ -453,6 +461,27 @@ unsafe fn print_fd(me: *mut Thread, fd: c_int, format: Ptr, arguments: Arguments
     }
 }
 
+/// The `fscanf` family's: scanning reads from the stream, exited and under
+/// its lock, and what it read past the last match goes back to it.
+unsafe fn scan_stream(me: *mut Thread, file: Ptr, format: Ptr, arguments: Arguments) -> c_int {
+    let format = view::c_string(format);
+    let (found, result) = unsafe {
+        with(me, file, |state| {
+            let mut more = || state.read_byte();
+            let mut scanner = super::scanf::Scanner::streaming(&mut more);
+            let outcome = super::scanf::parse(&mut scanner, &format);
+            let rest = scanner.rest();
+            if !rest.is_empty() {
+                state.eof = false;
+            }
+            state.pushback.extend(rest.iter().rev());
+            outcome
+        })
+    };
+    unsafe { super::scanf::store(me, found, arguments) };
+    result
+}
+
 /// `getdelim`'s: the line goes into `*line`, grown as needed.
 unsafe fn get_delimited(me: *mut Thread, line: Ptr, size: Ptr, delimiter: c_int, file: Ptr) -> i64 {
     object::check_word_access(line, Access::Write);
@@ -474,6 +503,30 @@ unsafe fn get_delimited(me: *mut Thread, line: Ptr, size: Ptr, delimiter: c_int,
         view::write(buffer, &[&bytes[..], &[0]].concat());
     }
     bytes.len() as i64
+}
+
+/// `fread`: whole items of `size` bytes, up to `count` of them.
+unsafe fn read_items(thread: *mut Thread, buffer: Ptr, size: usize, count: usize, file: Ptr) -> usize {
+    let Some(total) = size.checked_mul(count).filter(|&total| total > 0) else { return 0 };
+    object::check_access(buffer, total, Access::Write);
+    let bytes = unsafe { with(thread, file, |state| state.read_until(total, None)) };
+    view::write(buffer, &bytes);
+    bytes.len() / size
+}
+
+/// `fgets`: a line, or what fits of it in `size` bytes with a terminator.
+unsafe fn read_line(thread: *mut Thread, buffer: Ptr, size: c_int, file: Ptr) -> Ptr {
+    if size <= 0 {
+        unsafe { set_errno(thread, libc::EINVAL) };
+        return Ptr::NULL;
+    }
+    object::check_access(buffer, size as usize, Access::Write);
+    let bytes = unsafe { with(thread, file, |state| state.read_until(size as usize - 1, Some(b'\n'))) };
+    if bytes.is_empty() && size > 1 {
+        return Ptr::NULL;
+    }
+    view::write(buffer, &[&bytes[..], &[0]].concat());
+    buffer
 }
 
 natives! {
@@ -559,11 +612,13 @@ natives! {
     }
 
     fn fread(thread: *mut Thread, buffer: Ptr, size: usize, count: usize, file: Ptr) -> usize {
-        let Some(total) = size.checked_mul(count).filter(|&total| total > 0) else { return 0 };
-        object::check_access(buffer, total, Access::Write);
-        let bytes = unsafe { with(thread, file, |state| state.read_until(total, None)) };
-        view::write(buffer, &bytes);
-        bytes.len() / size
+        unsafe { read_items(thread, buffer, size, count, file) }
+    }
+
+    // `_FORTIFY_SOURCE`'s, with the buffer's size as the compiler knew it,
+    // which the access checks make moot.
+    fn __fread_chk(thread: *mut Thread, buffer: Ptr, known: usize, size: usize, count: usize, file: Ptr) -> usize {
+        unsafe { read_items(thread, buffer, size, count, file) }
     }
 
     fn fwrite(thread: *mut Thread, buffer: Ptr, size: usize, count: usize, file: Ptr) -> usize {
@@ -582,17 +637,11 @@ natives! {
     }
 
     fn fgets(thread: *mut Thread, buffer: Ptr, size: c_int, file: Ptr) -> Ptr {
-        if size <= 0 {
-            unsafe { set_errno(thread, libc::EINVAL) };
-            return Ptr::NULL;
-        }
-        object::check_access(buffer, size as usize, Access::Write);
-        let bytes = unsafe { with(thread, file, |state| state.read_until(size as usize - 1, Some(b'\n'))) };
-        if bytes.is_empty() && size > 1 {
-            return Ptr::NULL;
-        }
-        view::write(buffer, &[&bytes[..], &[0]].concat());
-        buffer
+        unsafe { read_line(thread, buffer, size, file) }
+    }
+
+    fn __fgets_chk(thread: *mut Thread, buffer: Ptr, known: usize, size: c_int, file: Ptr) -> Ptr {
+        unsafe { read_line(thread, buffer, size, file) }
     }
 
     fn fputc(thread: *mut Thread, c: c_int, file: Ptr) -> c_int {
@@ -973,6 +1022,99 @@ natives! {
     fn __vasprintf_chk(thread: *mut Thread, place: Ptr, flag: c_int, format: Ptr, list: Ptr) -> c_int {
         unsafe { print_new(thread, place, format, Arguments::List(list)) }
     }
+
+    fn fscanf(thread: *mut Thread, file: Ptr, format: Ptr, rest: Rest) -> c_int {
+        unsafe { scan_stream(thread, file, format, Arguments::Call(rest)) }
+    }
+
+    fn vfscanf(thread: *mut Thread, file: Ptr, format: Ptr, list: Ptr) -> c_int {
+        unsafe { scan_stream(thread, file, format, Arguments::List(list)) }
+    }
+
+    fn scanf(thread: *mut Thread, format: Ptr, rest: Rest) -> c_int {
+        let file = standard_file(thread, 0);
+        unsafe { scan_stream(thread, file, format, Arguments::Call(rest)) }
+    }
+
+    fn vscanf(thread: *mut Thread, format: Ptr, list: Ptr) -> c_int {
+        let file = standard_file(thread, 0);
+        unsafe { scan_stream(thread, file, format, Arguments::List(list)) }
+    }
+
+    // <stdio_ext.h>. Rust's streams keep their buffers to themselves, so
+    // they report nothing pending.
+    fn __fpending(thread: *mut Thread, file: Ptr) -> usize {
+        unsafe extern "C" {
+            fn __fpending(file: *mut libc::FILE) -> usize;
+        }
+        unsafe { with(thread, file, |state| state.host().map_or(0, |host| __fpending(host))) }
+    }
+
+    fn __fpurge(thread: *mut Thread, file: Ptr) -> () {
+        unsafe extern "C" {
+            fn __fpurge(file: *mut libc::FILE);
+        }
+        unsafe {
+            with(thread, file, |state| {
+                state.pushback.clear();
+                if let Some(host) = state.host() {
+                    __fpurge(host);
+                }
+            })
+        }
+    }
+
+    fn __freading(thread: *mut Thread, file: Ptr) -> c_int {
+        unsafe extern "C" {
+            fn __freading(file: *mut libc::FILE) -> c_int;
+        }
+        unsafe { with(thread, file, |state| match state.backend { Backend::Stdin => 1, Backend::Host(host) => __freading(host as *mut libc::FILE), _ => 0 }) }
+    }
+
+    fn __fwriting(thread: *mut Thread, file: Ptr) -> c_int {
+        unsafe extern "C" {
+            fn __fwriting(file: *mut libc::FILE) -> c_int;
+        }
+        unsafe { with(thread, file, |state| match state.backend { Backend::Stdout | Backend::Stderr => 1, Backend::Host(host) => __fwriting(host as *mut libc::FILE), _ => 0 }) }
+    }
+
+    fn __freadable(thread: *mut Thread, file: Ptr) -> c_int {
+        unsafe extern "C" {
+            fn __freadable(file: *mut libc::FILE) -> c_int;
+        }
+        unsafe { with(thread, file, |state| match state.backend { Backend::Stdin => 1, Backend::Host(host) => __freadable(host as *mut libc::FILE), _ => 0 }) }
+    }
+
+    fn __fwritable(thread: *mut Thread, file: Ptr) -> c_int {
+        unsafe extern "C" {
+            fn __fwritable(file: *mut libc::FILE) -> c_int;
+        }
+        unsafe { with(thread, file, |state| match state.backend { Backend::Stdout | Backend::Stderr => 1, Backend::Host(host) => __fwritable(host as *mut libc::FILE), _ => 0 }) }
+    }
+
+    fn __flbf(thread: *mut Thread, file: Ptr) -> c_int {
+        unsafe extern "C" {
+            fn __flbf(file: *mut libc::FILE) -> c_int;
+        }
+        unsafe { with(thread, file, |state| match state.backend { Backend::Stdout => 1, Backend::Host(host) => __flbf(host as *mut libc::FILE), _ => 0 }) }
+    }
+
+    fn __fbufsize(thread: *mut Thread, file: Ptr) -> usize {
+        unsafe extern "C" {
+            fn __fbufsize(file: *mut libc::FILE) -> usize;
+        }
+        unsafe { with(thread, file, |state| state.host().map_or(0, |host| __fbufsize(host))) }
+    }
+
+    // Every stream takes its own lock around each call.
+    fn __fsetlocking(thread: *mut Thread, file: Ptr, kind: c_int) -> c_int {
+        stream(file);
+        1
+    }
+
+    fn _flushlbf(thread: *mut Thread) -> () {
+        unsafe { plain(thread, || drop(std::io::stdout().flush())) }
+    }
 }
 
 pub fn aliases() -> Vec<(&'static str, *const ())> {
@@ -996,6 +1138,7 @@ pub fn aliases() -> Vec<(&'static str, *const ())> {
         ("pizlonated_fgetc_unlocked", fgetc::getter as *const ()),
         ("pizlonated_getchar_unlocked", getchar::getter as *const ()),
         ("pizlonated_fgets_unlocked", fgets::getter as *const ()),
+        ("pizlonated___fgets_unlocked_chk", __fgets_chk::getter as *const ()),
         ("pizlonated_putc", fputc::getter as *const ()),
         ("pizlonated_putwc", fputwc::getter as *const ()),
         ("pizlonated_putwc_unlocked", fputwc::getter as *const ()),
@@ -1011,6 +1154,7 @@ pub fn aliases() -> Vec<(&'static str, *const ())> {
         ("pizlonated_fputs_unlocked", fputs::getter as *const ()),
         ("pizlonated_fwrite_unlocked", fwrite::getter as *const ()),
         ("pizlonated_fread_unlocked", fread::getter as *const ()),
+        ("pizlonated___fread_unlocked_chk", __fread_chk::getter as *const ()),
         ("pizlonated_fflush_unlocked", fflush::getter as *const ()),
         ("pizlonated_feof_unlocked", feof::getter as *const ()),
         ("pizlonated_ferror_unlocked", ferror::getter as *const ()),
@@ -1028,5 +1172,16 @@ pub fn aliases() -> Vec<(&'static str, *const ())> {
         ("pizlonated__IO_funlockfile", funlockfile::getter as *const ()),
         ("pizlonated__IO_ftrylockfile", ftrylockfile::getter as *const ()),
         ("pizlonated_setbuffer", setbuf::getter as *const ()),
+        ("pizlonated___isoc99_fscanf", fscanf::getter as *const ()),
+        ("pizlonated___isoc23_fscanf", fscanf::getter as *const ()),
+        ("pizlonated__IO_fscanf", fscanf::getter as *const ()),
+        ("pizlonated___isoc99_vfscanf", vfscanf::getter as *const ()),
+        ("pizlonated___isoc23_vfscanf", vfscanf::getter as *const ()),
+        ("pizlonated__IO_vfscanf", vfscanf::getter as *const ()),
+        ("pizlonated___vfscanf", vfscanf::getter as *const ()),
+        ("pizlonated___isoc99_scanf", scanf::getter as *const ()),
+        ("pizlonated___isoc23_scanf", scanf::getter as *const ()),
+        ("pizlonated___isoc99_vscanf", vscanf::getter as *const ()),
+        ("pizlonated___isoc23_vscanf", vscanf::getter as *const ()),
     ]
 }

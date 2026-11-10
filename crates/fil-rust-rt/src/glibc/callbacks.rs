@@ -136,7 +136,7 @@ unsafe fn swap(me: *mut Thread, a: Ptr, b: Ptr, spare: Ptr, size: usize) {
 
 /// Sorts `count` elements of `size` bytes at `base` in place, by heapsort:
 /// the comparison only ever sees elements of the array.
-unsafe fn sort(me: *mut Thread, base: Ptr, count: usize, size: usize, compare: impl Fn(Ptr, Ptr) -> Option<c_int>) -> Option<()> {
+pub(crate) unsafe fn sort(me: *mut Thread, base: Ptr, count: usize, size: usize, compare: impl Fn(Ptr, Ptr) -> Option<c_int>) -> Option<()> {
     if count < 2 || size == 0 {
         return Some(());
     }
@@ -172,8 +172,20 @@ unsafe fn sort(me: *mut Thread, base: Ptr, count: usize, size: usize, compare: i
     Some(())
 }
 
-fn comparison(result: Ptr) -> c_int {
+pub(crate) fn comparison(result: Ptr) -> c_int {
     result.ptr as usize as u32 as c_int
+}
+
+/// `exit`: Fil-C's handlers, then what the process has to flush, then the
+/// host's `exit`, which runs Rust's and the host's handlers and the
+/// libraries' destructors.
+pub(crate) unsafe fn exit_process(thread: *mut Thread, status: c_int) -> ! {
+    unsafe {
+        run_handlers(thread, &AT_EXIT, status, |_| true);
+        crate::glibc::flush_all(thread);
+        thread::exit(thread);
+        libc::exit(status)
+    }
 }
 
 natives! {
@@ -206,16 +218,8 @@ natives! {
         };
     }
 
-    // Fil-C's handlers, then what the process has to flush, then the host's
-    // `exit`, which runs Rust's and the host's handlers and the libraries'
-    // destructors.
     fn exit(thread: *mut Thread, status: c_int) -> () {
-        unsafe {
-            run_handlers(thread, &AT_EXIT, status, |_| true);
-            crate::glibc::flush_all(thread);
-            thread::exit(thread);
-            libc::exit(status)
-        }
+        unsafe { exit_process(thread, status) }
     }
 
     fn quick_exit(thread: *mut Thread, status: c_int) -> () {

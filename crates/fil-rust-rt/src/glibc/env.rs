@@ -185,14 +185,31 @@ unsafe fn refresh_environ(me: *mut Thread, create: bool) -> Ptr {
             Some(((ptr, lower), true)) => Ptr { ptr: ptr as *mut u8, lower: lower as *mut u8 },
             current => {
                 let frame = NativeFrame::push(me);
-                let holder = match current {
+                let mut holder = match current {
                     Some(((ptr, lower), _)) => Ptr { ptr: ptr as *mut u8, lower: lower as *mut u8 },
                     None => holder(me),
                 };
-                let array = string_array(me, &now);
-                ptrs::store(me, holder, array);
-                let mut state = thread::lock_entered(me, &ENVIRON);
-                *state = Some(Environ { holder: (holder.ptr as usize, holder.lower as usize), snapshot: now });
+                let mut now = now;
+                // Built unlocked, since building allocates; stored only if
+                // the environment is still what it was built from, so a
+                // thread that read it earlier can't store an older one over
+                // a newer.
+                loop {
+                    let array = string_array(me, &now);
+                    let mut state = thread::lock_entered(me, &ENVIRON);
+                    let latest = entries();
+                    if latest != now {
+                        drop(state);
+                        now = latest;
+                        continue;
+                    }
+                    if let Some(state) = state.as_ref() {
+                        holder = Ptr { ptr: state.holder.0 as *mut u8, lower: state.holder.1 as *mut u8 };
+                    }
+                    ptrs::store(me, holder, array);
+                    *state = Some(Environ { holder: (holder.ptr as usize, holder.lower as usize), snapshot: now });
+                    break;
+                }
                 frame.pop(me);
                 holder
             }
@@ -244,5 +261,8 @@ pub fn aliases() -> Vec<(&'static str, *const ())> {
         ("pizlonated__environ", environ as *const ()),
         ("pizlonated_program_invocation_name", program_invocation_name as *const ()),
         ("pizlonated_program_invocation_short_name", program_invocation_short_name as *const ()),
+        ("pizlonated___progname_full", program_invocation_name as *const ()),
+        ("pizlonated___progname", program_invocation_short_name as *const ()),
+        ("pizlonated___libc_secure_getenv", secure_getenv::getter as *const ()),
     ]
 }

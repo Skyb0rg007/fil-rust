@@ -139,7 +139,8 @@ const SUPPORT_WRAPPERS: &[(&str, &str)] = &[
 /// The libc functions and variables the glibc flavor has natives for, by
 /// their C names.
 pub fn libc_names() -> Vec<&'static str> {
-    glibc::table().into_iter().map(|(name, _)| name.trim_start_matches("pizlonated_")).collect()
+    // Not the natives for old versions, which are named `name@version`.
+    glibc::table().into_iter().map(|(name, _)| name.trim_start_matches("pizlonated_")).filter(|name| !name.contains('@')).collect()
 }
 
 /// What implements the runtime stub's symbols, by name.
@@ -186,13 +187,17 @@ unsafe fn fill_stub(
                 symbol.cast::<*const ()>().write(function);
             }
         }
+        // A stand-in's slot for an old version is named `name@version`, and
+        // takes the plain name's native unless that version has its own.
         for index in 0..count {
             let name = std::ffi::CStr::from_ptr(*names.add(index));
             let text = name.to_str().map_err(|e| e.to_string())?;
-            if let Some(&function) = implemented.get(text) {
+            let plain = text.split_once('@').map_or(text, |(plain, _)| plain);
+            if let Some(&function) = implemented.get(text).or_else(|| implemented.get(plain)) {
                 table.add(index).write(function);
             } else if !support.is_null() {
-                let symbol = libc::dlsym(support, name.as_ptr());
+                let plain = std::ffi::CString::new(plain).unwrap();
+                let symbol = libc::dlsym(support, plain.as_ptr());
                 if !symbol.is_null() {
                     table.add(index).write(symbol.cast());
                 }

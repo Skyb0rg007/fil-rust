@@ -12,7 +12,7 @@ use crate::glibc::set_errno;
 use crate::sys::{one_out, plain};
 use crate::thread::{self, NativeFrame};
 use crate::view::{self, Bytes};
-use crate::{globals, object, ptrs};
+use crate::{object, ptrs};
 
 use super::interned;
 
@@ -94,18 +94,6 @@ unsafe fn broken_down(
     result
 }
 
-/// A static buffer, like glibc's for `localtime` and `ctime`: one for the
-/// process, made once, living for good.
-unsafe fn static_buffer(me: *mut Thread, cell: &'static Mutex<Option<(usize, usize)>>, size: usize) -> Ptr {
-    let mut made = unsafe { thread::lock_entered(me, cell) };
-    let (ptr, lower) = *made.get_or_insert_with(|| unsafe {
-        let object = object::allocate(me, size, 0);
-        globals::keep(object);
-        let ptr = Ptr::for_object(object);
-        (ptr.ptr as usize, ptr.lower as usize)
-    });
-    Ptr { ptr: ptr as *mut u8, lower: lower as *mut u8 }
-}
 
 static STATIC_TM: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 static STATIC_TEXT: Mutex<Option<(usize, usize)>> = Mutex::new(None);
@@ -159,13 +147,34 @@ natives! {
     }
 
     fn localtime(thread: *mut Thread, time: Ptr) -> Ptr {
-        let result = unsafe { static_buffer(thread, &STATIC_TM, TM_SIZE) };
+        let result = unsafe { crate::glibc::static_storage(thread, &STATIC_TM, TM_SIZE) };
         unsafe { broken_down(thread, time, result, libc::localtime_r) }
     }
 
     fn gmtime(thread: *mut Thread, time: Ptr) -> Ptr {
-        let result = unsafe { static_buffer(thread, &STATIC_TM, TM_SIZE) };
+        let result = unsafe { crate::glibc::static_storage(thread, &STATIC_TM, TM_SIZE) };
         unsafe { broken_down(thread, time, result, libc::gmtime_r) }
+    }
+
+    // What it reads goes into `tm`; it never sets the zone's name, which
+    // stays the program's.
+    fn strptime(thread: *mut Thread, input: Ptr, format: Ptr, tm: Ptr) -> Ptr {
+        let mut host = read_tm(tm);
+        object::check_access(tm, TM_SIZE, Access::Write);
+        let text = unsafe { crate::sys::text(input) };
+        let format = unsafe { crate::sys::text(format) };
+        let end = unsafe { plain(thread, || libc::strptime(text.as_ptr(), format.as_ptr(), &mut host.tm)) };
+        if end.is_null() {
+            return Ptr::NULL;
+        }
+        let tm_value = &host.tm;
+        let ints = [tm_value.tm_sec, tm_value.tm_min, tm_value.tm_hour, tm_value.tm_mday, tm_value.tm_mon, tm_value.tm_year, tm_value.tm_wday, tm_value.tm_yday, tm_value.tm_isdst];
+        let mut bytes: Vec<u8> = ints.iter().flat_map(|int| int.to_le_bytes()).collect();
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&tm_value.tm_gmtoff.to_le_bytes());
+        view::write(tm, &bytes);
+        let consumed = end as usize - text.as_ptr() as usize;
+        input.with_ptr(input.ptr.wrapping_add(consumed))
     }
 
     fn mktime(thread: *mut Thread, tm: Ptr) -> i64 {
@@ -210,7 +219,7 @@ natives! {
     }
 
     fn asctime(thread: *mut Thread, tm: Ptr) -> Ptr {
-        let buffer = unsafe { static_buffer(thread, &STATIC_TEXT, 26) };
+        let buffer = unsafe { crate::glibc::static_storage(thread, &STATIC_TEXT, 26) };
         unsafe { asctime_into(thread, tm, buffer) }
     }
 
@@ -229,7 +238,7 @@ natives! {
         if unsafe { broken_down(thread, time, Ptr::for_object(tm), libc::localtime_r) }.ptr.is_null() {
             return Ptr::NULL;
         }
-        let buffer = unsafe { static_buffer(thread, &STATIC_TEXT, 26) };
+        let buffer = unsafe { crate::glibc::static_storage(thread, &STATIC_TEXT, 26) };
         unsafe { asctime_into(thread, Ptr::for_object(tm), buffer) }
     }
 }
@@ -249,13 +258,13 @@ static TZNAME: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 
 /// The storage behind `timezone`, holding the host's value as it is now.
 unsafe extern "C" fn timezone(me: *mut Thread, _: *const Origin) -> Ptr {
-    let storage = unsafe { static_buffer(me, &TIMEZONE, 8) };
+    let storage = unsafe { crate::glibc::static_storage(me, &TIMEZONE, 8) };
     view::write(storage, &unsafe { HOST_TIMEZONE }.to_le_bytes());
     storage
 }
 
 unsafe extern "C" fn daylight(me: *mut Thread, _: *const Origin) -> Ptr {
-    let storage = unsafe { static_buffer(me, &DAYLIGHT, 4) };
+    let storage = unsafe { crate::glibc::static_storage(me, &DAYLIGHT, 4) };
     view::write(storage, &unsafe { HOST_DAYLIGHT }.to_le_bytes());
     storage
 }
@@ -263,7 +272,7 @@ unsafe extern "C" fn daylight(me: *mut Thread, _: *const Origin) -> Ptr {
 unsafe extern "C" fn tzname(me: *mut Thread, _: *const Origin) -> Ptr {
     unsafe {
         let frame = NativeFrame::push(me);
-        let storage = static_buffer(me, &TZNAME, 2 * WORD_SIZE);
+        let storage = crate::glibc::static_storage(me, &TZNAME, 2 * WORD_SIZE);
         for (index, &name) in (&raw const HOST_TZNAME).read().iter().enumerate() {
             let name = if name.is_null() { Ptr::NULL } else { interned(me, std::ffi::CStr::from_ptr(name).to_bytes()) };
             ptrs::store(me, storage.with_ptr(storage.ptr.add(index * WORD_SIZE)), name);

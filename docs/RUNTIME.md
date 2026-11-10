@@ -596,6 +596,65 @@ Each ends green in Nix and is committed.
   `glibc-gc-stress`, `musl` (`fil-rust-rt` and the libc-free tests), `examples`, `clippy`.
   README and DESIGN are rewritten for the new model.
 
+### After the switch: libc breadth (2026-11-09)
+
+What to add next came from what the distribution's own libraries and programs import: 1,389 of
+glibc's names now have natives, and of the 2,526 exported names still missing, 319 are imported by
+something in the distribution, most by one or two binaries (`__libc_start_main`, which only
+executables need, and `__gconv_transliterate`, which only glibc's own converter modules import,
+lead the list). The additions, each over the host's on copies unless it says otherwise:
+
+- **Users and groups** (`users.rs`): `getpw*`, `getgr*` and `getspnam`, plain, `_r` and the
+  `*ent` walks, `getgrouplist`, `initgroups`, `getlogin`, and the `utmpx` functions. The plain
+  forms build each entry in an object of their own; the `_r` forms lay the strings out in the
+  caller's buffer and report `ERANGE` as glibc does when it's short (`records.rs`).
+- **Names and addresses** (`netdb.rs`): `getaddrinfo` (each `addrinfo` one object with its address
+  inside), `getnameinfo`, the `gethostby*`, `getservby*` and `getprotoby*` families with `h_errno`
+  per thread, the `inet_*` conversions, `if_*`, and `getifaddrs`.
+- **Terminals** (`terminal.rs`): `termios`, the speed functions, `tcdrain` and friends, `ttyname`,
+  `ctermid` and pseudo-terminals. From glibc 2.42 a speed is a baud rate (`B9600` is 9600); the host
+  that runs the tests can be older, so the default versions turn baud rates into the old constants
+  for the host's `GLIBC_2.2.5` functions, found with `dlvsym`, and the old versions pass them on.
+  For that, a stand-in now has a slot for each version of a symbol: the default's is named for the
+  symbol and the others `name@version`, and a native named so takes that version's place.
+- **Patterns** (`patterns.rs`): `fnmatch`, `glob` (with `GLOB_APPEND`, `GLOB_DOOFFS`, and the
+  error function called afterwards for each directory the host couldn't read; `GLOB_ALTDIRFUNC`
+  fails by name), and POSIX regular expressions. A compiled `regex_t` is the host's, kept in a
+  table of handles (`Handles` in `records.rs`): the program's holds an object standing for it in
+  its first word, found by identity, and `re_nsub` where the header puts it.
+- **Character sets** (`iconv.rs`): `iconv_open`, `iconv` and `iconv_close`, an `iconv_t` being a
+  handle as a `regex_t` is.
+- **Option parsing** (`getopt.rs`): a port of glibc's `getopt`, `getopt_long` and
+  `getopt_long_only`, permuting the program's `argv` in place, with `optind`, `opterr`, `optopt`
+  and `optarg` the program's variables, `optopt` copied from the parser's own after each call as
+  glibc does.
+- **Message catalogs** (`intl.rs`): the C locale's `gettext` family, which hands each message back,
+  and the domain, directory and codeset bindings, remembered.
+- **Processes** (`spawn.rs`): the `exec` family (the list forms through the variadic arguments,
+  failing if the list has no null), `posix_spawn` and `posix_spawnp` with file actions (a handle
+  where glibc keeps its pointer) and attributes (plain data), and `system`.
+- **Streams**: `fscanf`, `scanf` and their `v` and `__isoc99_`/`__isoc23_` forms reading a stream a
+  byte at a time and pushing back what they didn't use; the `stdio_ext` functions; `__fread_chk`,
+  `__fgets_chk` and the like.
+- **Obstacks** (`obstack.rs`): glibc's `obstack.c` over the program's `struct obstack`, which its
+  macros work on directly; chunks come from the program's own functions through callbacks.
+- **Messages** (`messages.rs`): `err`, `warn` and their kin, `error` and `error_at_line` with
+  their variables, and `syslog`, `vsyslog` and their `_chk` forms (`syslog` had been taken for
+  `klogctl`, which is now the system call's name).
+- **The rest** (`misc.rs` and others): `dirname` and both `basename`s, the `mkstemp` family,
+  `rand`, `random` and the `*rand48` family on the host's state, `arc4random`, `getentropy`,
+  `strverscmp`, `rpmatch`, `getauxval` (numbers only), `confstr`, `strptime`, `scandir` with
+  `alphasort` and `versionsort`, `canonicalize_file_name`, `wait3`, `strerrorname_np`,
+  `sigabbrev_np`, `errno` and `__progname` as variables, `__libc_single_threaded` (always 0), a
+  `syscall` that passes on only calls whose arguments are numbers or checked here, and the
+  `_FORTIFY_SOURCE` functions whose extra argument comes last, forwarded to the plain ones.
+
+`libc_services` is the differential test for all of it: its fixture writes a transcript of each
+family (including spawning children, scanning directories and filling obstacks across chunks)
+built for Fil-C and for the host, and misused handles trap by identity. The harness the libc
+suites share (`tests/common/differential.rs`) builds the host side, reads transcripts and runs the
+cases meant to fail in processes of their own.
+
 Not in this plan: true no-GC mode, concurrent or parallel marking, the LLVM JIT, the sampling
 profiler.
 

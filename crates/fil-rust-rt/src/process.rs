@@ -14,12 +14,20 @@ use crate::thread;
 
 /// A null-terminated array of strings, copied so that no other thread can
 /// change it under the kernel.
-struct Strings {
+pub(crate) struct Strings {
     _strings: Vec<CString>,
-    pointers: Vec<*const c_char>,
+    pub(crate) pointers: Vec<*const c_char>,
 }
 
-unsafe fn strings(thread: *mut Thread, user: Ptr) -> Strings {
+impl Strings {
+    pub(crate) fn of(strings: Vec<CString>) -> Strings {
+        let mut pointers: Vec<*const c_char> = strings.iter().map(|string| string.as_ptr()).collect();
+        pointers.push(null());
+        Strings { _strings: strings, pointers }
+    }
+}
+
+pub(crate) unsafe fn strings(thread: *mut Thread, user: Ptr) -> Strings {
     let mut entry = user;
     let mut strings = Vec::new();
     loop {
@@ -33,12 +41,10 @@ unsafe fn strings(thread: *mut Thread, user: Ptr) -> Strings {
         }
         entry = entry.with_ptr(entry.ptr.wrapping_add(size_of::<Ptr>() / 2));
     }
-    let mut pointers: Vec<*const c_char> = strings.iter().map(|string| string.as_ptr()).collect();
-    pointers.push(null());
-    Strings { _strings: strings, pointers }
+    Strings::of(strings)
 }
 
-unsafe fn strings_or_null(thread: *mut Thread, user: Ptr) -> Option<Strings> {
+pub(crate) unsafe fn strings_or_null(thread: *mut Thread, user: Ptr) -> Option<Strings> {
     (!user.ptr.is_null()).then(|| unsafe { strings(thread, user) })
 }
 
