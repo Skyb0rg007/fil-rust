@@ -432,11 +432,16 @@ unsafe fn deliver_forwarded(thread: *mut Thread) {
     }
 }
 
-/// Runs the handlers that are waiting, on an entered thread.
+/// Runs the handlers that are waiting, on an entered thread, unless it's
+/// holding them back, whoever asked.
 pub unsafe fn handle_deferred(thread: *mut Thread) {
     unsafe {
         if (*thread).state.fetch_and(!STATE_DEFERRED_SIGNAL, Ordering::AcqRel) & STATE_DEFERRED_SIGNAL != 0 {
-            consume(thread);
+            if (*thread).signal_deferral_depth != 0 {
+                extra(thread).signals.held_back = true;
+            } else {
+                consume(thread);
+            }
         }
     }
 }

@@ -116,6 +116,27 @@ int signals_held_back(int count)
     return before ? -before : deferred_count;
 }
 
+static void ignore_it(int sig) { (void)sig; }
+
+/* As signals_held_back, with `forward` sending a signal from a thread that
+   isn't Fil-C's halfway through, which waits on this one's safepoint. */
+int signals_held_back_while_forwarding(int count, void (*forward)(int))
+{
+    int sig = SIGRTMIN + 4;
+    if (install(sig, count_it, 0) || install(SIGRTMIN + 5, ignore_it, 0))
+        return -1;
+    deferred_count = 0;
+    zincrement_signal_deferral_depth();
+    for (int i = 0; i < count; i++) {
+        if (i == count / 2)
+            forward(SIGRTMIN + 5);
+        raise(sig);
+    }
+    int before = deferred_count;
+    zdecrement_signal_deferral_depth();
+    return before ? -before : deferred_count;
+}
+
 static void* volatile kept;
 static void (*volatile handler_collect)(void);
 static void collect_in_handler(int sig)

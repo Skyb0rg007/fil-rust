@@ -17,6 +17,7 @@ fil_rust::foreign! {
         fn recurse_forever(depth: i32) -> i32;
         fn signal_while_running() -> i32;
         fn signals_held_back(count: i32) -> i32;
+        fn signals_held_back_while_forwarding(count: i32, forward: fn(i32)) -> i32;
         fn collection_in_handler(collect: fn()) -> i32;
         fn jump_out_of_handler() -> i32;
         fn handler_sees_siginfo(value: i32) -> i32;
@@ -73,6 +74,21 @@ fn child_entry() {
         }
         "fil-c-overflow" => {
             rt.run(|fil| s.recurse_forever(fil, 0).unwrap());
+        }
+        // Alone in the process, the thread here is the one forwarded signals
+        // go to, so they wait on it.
+        "held-back-while-forwarding" => {
+            let held = rt.run(|fil| {
+                let forward = fil
+                    .callback::<fn(i32), _>(|_fil, (signal,)| {
+                        std::thread::spawn(move || unsafe { libc::pthread_kill(libc::pthread_self(), signal) })
+                            .join()
+                            .unwrap();
+                    })
+                    .unwrap();
+                s.signals_held_back_while_forwarding(fil, 300, forward.get(fil)).unwrap()
+            });
+            assert_eq!(held, 300);
         }
         other => panic!("unknown child case {other}"),
     }
@@ -169,6 +185,12 @@ fn a_running_thread_takes_a_signal_at_its_next_safepoint() {
 #[test]
 fn signals_held_back_all_arrive() {
     assert_eq!(handlers(|fil, s| s.signals_held_back(fil, 300).unwrap()), 300);
+}
+
+#[test]
+fn signals_held_back_stay_held_while_another_is_forwarded() {
+    let o = run_child("held-back-while-forwarding");
+    assert!(o.status.success(), "{}", stderr(&o));
 }
 
 #[test]
