@@ -385,9 +385,9 @@ next safepoint, or as it comes back from a blocking call. A signal that lands
 on a thread that isn't Fil-C's (any Rust thread outside `run`) goes to the
 thread that installed the handler, if it's alive and doesn't block it;
 otherwise to another attached thread; otherwise it waits for the next to
-attach. The runtime wakes threads with signal 34, so `__libc_current_sigrtmin`
-returns 35 to keep Fil-C code off it; Rust code in the process shouldn't use
-it either. Fil-C never handles synchronous fault signals, so Rust's
+attach. The runtime wakes threads with the host's `SIGRTMIN` (34), so the glibc
+flavor's `__libc_current_sigrtmin` returns the host's plus one to keep Fil-C
+code off it; Rust code in the process shouldn't use it either. Fil-C never handles synchronous fault signals, so Rust's
 stack-overflow detection keeps working; a Fil-C stack overflow is a Fil-C
 panic.
 

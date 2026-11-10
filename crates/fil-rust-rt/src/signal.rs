@@ -62,11 +62,11 @@ static MAIN_THREAD: AtomicPtr<Thread> = AtomicPtr::new(null_mut());
 /// signal `n`.
 static MAIN_MASK: AtomicU64 = AtomicU64::new(0);
 
-/// Wakes the main thread for a signal that was forwarded. It's musl's
-/// `SIGSYNCCALL`, which programs can't send, handle or block, and above what
-/// the glibc flavor's `SIGRTMIN` says. The host's glibc
-/// doesn't use it, but it's what glibc gives as `SIGRTMIN`, so Rust code in the
-/// same process mustn't use that.
+/// Wakes the main thread for a signal that was forwarded. It's the host
+/// glibc's `SIGRTMIN` (and musl's `SIGSYNCCALL`), which programs can't send,
+/// handle or block: the glibc flavor's `SIGRTMIN` is the host's plus one. The
+/// host's glibc doesn't use it itself, but Rust code in the same process
+/// mustn't either.
 pub const WAKE: c_int = 34;
 
 /// Whether [`WAKE`] restarts system calls, which follows the handler of the

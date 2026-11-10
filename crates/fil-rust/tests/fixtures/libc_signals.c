@@ -13,6 +13,8 @@ static void on_usr1(int signal) { (void)signal; usr1_count++; }
 
 int install_usr1(void) { return signal(SIGUSR1, on_usr1) == SIG_ERR ? -1 : 0; }
 int usr1_seen(void) { return usr1_count; }
+int realtime_minimum(void) { return SIGRTMIN; }
+int realtime_maximum(void) { return SIGRTMAX; }
 
 /* signal hands back what was there before. */
 int signal_returns_the_old_handler(void)

@@ -104,6 +104,15 @@ fn signal_hands_back_the_old_handler() {
 }
 
 #[test]
+fn realtime_signals_start_above_the_hosts_sigrtmin() {
+    if glibc() {
+        // The host's is the runtime's, for waking threads.
+        assert_eq!(call("realtime_minimum"), libc::SIGRTMIN() + 1);
+        assert_eq!(call("realtime_maximum"), libc::SIGRTMAX());
+    }
+}
+
+#[test]
 fn timers_fire() {
     if glibc() {
         assert_eq!(call("timer_fires"), 1);

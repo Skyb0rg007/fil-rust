@@ -97,6 +97,11 @@ fn load_stub(flavor: Flavor) -> Result<Installed, String> {
     unsafe { fill_stub(handle, &runtime_table(), support) }?;
     // musl's stand-in has no slots: it's only a soname.
     if flavor == Flavor::Glibc {
+        // The glibc flavor's `SIGRTMIN` is the host's plus one, which only
+        // stays clear of the wake-up signal if that's the host's.
+        if libc::SIGRTMIN() != signal::WAKE {
+            return Err(format!("the host's SIGRTMIN is {}, not {}, the signal the runtime wakes threads with", libc::SIGRTMIN(), signal::WAKE));
+        }
         glibc::math::prepare();
         let mut natives: std::collections::HashMap<_, _> = glibc::table().into_iter().collect();
         // The support library keeps a table of what each descriptor is, so

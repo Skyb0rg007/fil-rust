@@ -131,9 +131,9 @@ natives! {
         unsafe { install(thread, signal, handler, libc::SA_RESETHAND | libc::SA_NODEFER) }
     }
 
-    // Above the runtime's wake-up signal, which glibc gives as SIGRTMIN.
+    // One above the host's, which the runtime takes for waking threads.
     fn __libc_current_sigrtmin(thread: *mut Thread) -> c_int {
-        crate::signal::WAKE + 1
+        libc::SIGRTMIN() + 1
     }
 
     fn __libc_current_sigrtmax(thread: *mut Thread) -> c_int {
