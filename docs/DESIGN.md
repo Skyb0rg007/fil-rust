@@ -530,12 +530,15 @@ what they use) and the generator rewrites its output with `syn`:
 - a function-pointer typedef becomes a plain `fn(..) -> R` type, so it works
   with `Callback`; in fields, function pointers are `FilFn<'f, ..>`
 - opaque structs become uninhabited marker enums
-- functions and `extern` globals go into one `foreign!` struct
+- functions and `extern` globals go into one `foreign!` struct; a variadic
+  `fn f(a: A, ...) -> R` becomes a method taking the fixed arguments and
+  returning a `VarCall<R>`, whose `arg` applies C's default promotions (an
+  unpromoted `float` would be read as some other `double`)
 
 What can't be represented is left out with a reason, which propagates:
 unions, bitfields and flexible arrays make a struct opaque (usable only
 behind a pointer); a typedef or function that uses such a type by value, a
-variadic function, or a `long double` is dropped. The output is formatted
+variadic function pointer, or a `long double` is dropped. The output is formatted
 with prettyplease. `tests/generated/` holds bindings for two fixture headers;
 fil-rust's tests compile and run them, and fil-rust-bindgen's tests check
 that they are up to date.

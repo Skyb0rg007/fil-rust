@@ -182,7 +182,7 @@ mod ptr;
 mod runtime;
 mod types;
 
-pub use call::{DynArgs, DynCall, FilArg, FilFn, FilSig, Function};
+pub use call::{DynArgs, DynCall, FilArg, FilFn, FilSig, Function, VarArg, VarCall};
 pub use callback::Callback;
 pub use error::{Error, Result};
 pub use fil_rust_sys::Flavor;
@@ -237,43 +237,57 @@ pub mod __private {
 /// exist (and to be data) at the same time.
 /// It is `Send + Sync + Clone`. Each method takes the [`Fil`] followed by the
 /// arguments as their Rust values ([`FilType::Value`]).
+///
+/// A variadic `fn printf(fmt: Ptr<c_char>, ...) -> i32;` becomes a method
+/// taking the fixed arguments and returning a [`VarCall`], which takes the
+/// rest one at a time, promoted as C promotes them:
+/// `lib.printf(fil, fmt).arg(1.5f32).arg(7u8).call()`.
 #[macro_export]
 macro_rules! foreign {
     (
         $(#[$meta:meta])*
         $vis:vis struct $name:ident { $($body:tt)* }
     ) => {
-        $crate::foreign!(@parse [$(#[$meta])*] [$vis] $name [] [] $($body)*);
+        $crate::foreign!(@parse [$(#[$meta])*] [$vis] $name [] [] [] $($body)*);
     };
 
-    // Sorts the items into functions and globals.
-    (@parse $m:tt $v:tt $name:ident [$($fns:tt)*] $statics:tt
+    // Sorts the items into functions, variadic functions and globals.
+    (@parse $m:tt $v:tt $name:ident $fns:tt [$($vfns:tt)*] $statics:tt
+        $(#[$fmeta:meta])* fn $func:ident ( $($arg:ident : $aty:ty ,)* ... ) $(-> $ret:ty)? ;
+        $($rest:tt)*
+    ) => {
+        $crate::foreign!(@parse $m $v $name $fns
+            [$($vfns)* { [$(#[$fmeta])*] $func [$($arg : $aty),*] [$crate::foreign!(@ret $($ret)?)] }]
+            $statics $($rest)*);
+    };
+    (@parse $m:tt $v:tt $name:ident [$($fns:tt)*] $vfns:tt $statics:tt
         $(#[$fmeta:meta])* fn $func:ident ( $($arg:ident : $aty:ty),* $(,)? ) $(-> $ret:ty)? ;
         $($rest:tt)*
     ) => {
         $crate::foreign!(@parse $m $v $name
             [$($fns)* { [$(#[$fmeta])*] $func [$($arg : $aty),*] [$crate::foreign!(@ret $($ret)?)] }]
-            $statics $($rest)*);
+            $vfns $statics $($rest)*);
     };
     // `static mut` means the same as `static`: writes are checked anyway.
-    (@parse $m:tt $v:tt $name:ident $fns:tt $statics:tt
+    (@parse $m:tt $v:tt $name:ident $fns:tt $vfns:tt $statics:tt
         $(#[$smeta:meta])* static mut $global:ident : $gty:ty ;
         $($rest:tt)*
     ) => {
-        $crate::foreign!(@parse $m $v $name $fns $statics
+        $crate::foreign!(@parse $m $v $name $fns $vfns $statics
             $(#[$smeta])* static $global : $gty ; $($rest)*);
     };
-    (@parse $m:tt $v:tt $name:ident $fns:tt [$($statics:tt)*]
+    (@parse $m:tt $v:tt $name:ident $fns:tt $vfns:tt [$($statics:tt)*]
         $(#[$smeta:meta])* static $global:ident : $gty:ty ;
         $($rest:tt)*
     ) => {
-        $crate::foreign!(@parse $m $v $name $fns
+        $crate::foreign!(@parse $m $v $name $fns $vfns
             [$($statics)* { [$(#[$smeta])*] $global [$gty] }]
             $($rest)*);
     };
 
     (@parse [$(#[$meta:meta])*] [$vis:vis] $name:ident
         [$({ [$(#[$fmeta:meta])*] $func:ident [$($arg:ident : $aty:ty),*] [$ret:ty] })*]
+        [$({ [$(#[$vmeta:meta])*] $vfunc:ident [$($varg:ident : $vaty:ty),*] [$vret:ty] })*]
         [$({ [$(#[$smeta:meta])*] $global:ident [$gty:ty] })*]
     ) => {
         $(#[$meta])*
@@ -281,6 +295,7 @@ macro_rules! foreign {
         $vis struct $name {
             library: $crate::Library,
             $( $func: $crate::Function<fn($($aty),*) -> $ret>, )*
+            $( $vfunc: $crate::Function<fn($($vaty),*) -> $vret>, )*
         }
 
         #[allow(dead_code, clippy::too_many_arguments)]
@@ -303,6 +318,7 @@ macro_rules! foreign {
                 $( library.global::<$gty>(fil, stringify!($global))?; )*
                 Ok($name {
                     $( $func: library.function(fil, stringify!($func))?, )*
+                    $( $vfunc: library.function(fil, stringify!($vfunc))?, )*
                     library,
                 })
             }
@@ -320,6 +336,20 @@ macro_rules! foreign {
                     $($arg: <$aty as $crate::FilType>::Value<'f>),*
                 ) -> $crate::Result<<$ret as $crate::FilType>::Value<'f>> {
                     self.$func.call(fil, ($($arg,)*))
+                }
+            )*
+
+            $(
+                $(#[$vmeta])*
+                ///
+                /// Variadic: add the rest with [`arg`]($crate::VarCall::arg),
+                /// then [`call`]($crate::VarCall::call).
+                $vis fn $vfunc<'a, 'f>(
+                    &self,
+                    fil: &'a $crate::Fil<'f>,
+                    $($varg: <$vaty as $crate::FilType>::Value<'f>),*
+                ) -> $crate::VarCall<'a, 'f, $vret> {
+                    $crate::VarCall::new(self.$vfunc.dyn_call(fil)$(.arg_value::<$vaty>(&$varg))*)
                 }
             )*
 

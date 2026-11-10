@@ -4,14 +4,13 @@
 
 mod common;
 
-use std::ffi::c_char;
 use std::sync::{Arc, Mutex};
 
 include!("generated/api.rs");
 
 use api_ffi::*;
 use common::{fixture, runtime};
-use fil_rust::{Callback, FilFn, FilPtr, Ptr};
+use fil_rust::{Callback, FilFn, FilPtr};
 
 /// Held by the tests that change the library's globals, which the
 /// `opaque_handles_and_structs_with_pointers` test checks. Taken outside
@@ -169,19 +168,14 @@ fn self_referential_lists_and_void_pointers() {
 }
 
 #[test]
-fn variadic_functions_are_called_dynamically() {
+fn variadic_functions_take_promoted_arguments() {
     runtime().run(|fil| {
         let api = load(fil);
-        // Left out of the interface; call it through `DynCall`.
-        let printf = api.library().function::<fn(Ptr<c_char>) -> i32>(fil, "api_printf").unwrap();
-        let n = printf
-            .dyn_call(fil)
-            .arg(fil.c_str("%s-%d\n").unwrap())
-            .arg(fil.c_str("x").unwrap())
-            .arg(7i32)
-            .call::<i32>()
-            .unwrap();
-        assert_eq!(n, 4);
+        let fmt = fil.c_str("%s-%d-%g\n").unwrap();
+        // The `u8` goes as an `int` and the `f32` as a `double`, as C passes
+        // them to `...`.
+        let n = api.api_printf(fil, fmt).arg(fil.c_str("x").unwrap()).arg(7u8).arg(0.5f32).call().unwrap();
+        assert_eq!(n, 8);
     });
 }
 

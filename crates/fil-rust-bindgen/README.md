@@ -22,6 +22,8 @@ fil_rust_bindgen::Builder::new("include/api.h")
     .expect("writing bindings");
 ```
 
-What fil-rust can't express (variadic functions, bitfields, unions and
-flexible arrays by value, `long double`) is left out, with the reason in the
+A variadic function becomes a method that takes the fixed arguments and
+returns a `VarCall` for the rest. What fil-rust can't express (variadic
+function pointers, bitfields, unions and flexible arrays by value,
+`long double`) is left out, with the reason in the
 generated module's docs. Needs `LIBCLANG_PATH`.

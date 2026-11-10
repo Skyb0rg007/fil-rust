@@ -143,9 +143,11 @@ or, from a build script, `fil_rust_bindgen::Builder::new("include/api.h").genera
 C structs become `#[derive(FilType)]` structs (their layout checked against
 clang's), pointers become `Ptr<T>` / `FilPtr<'f, T>`, function-pointer
 typedefs become `fn` types usable with `Callback`, opaque structs become
-marker types, and functions and globals go into a `foreign!` struct.
-Constructs fil-rust can't express (variadic functions, bitfields, unions and
-flexible arrays by value, `long double`) are left out and listed in the
+marker types, and functions and globals go into a `foreign!` struct. A
+variadic function's method takes the fixed arguments and returns a `VarCall`,
+which promotes the rest as C does (`lib.printf(fil, fmt).arg(1.5f32).call()`).
+Constructs fil-rust can't express (variadic function pointers, bitfields,
+unions and flexible arrays by value, `long double`) are left out and listed in the
 generated module's docs.
 
 ## Development

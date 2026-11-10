@@ -12,7 +12,6 @@
 /// * function `take_flags`: parameter `f`: `flags` is only usable behind a pointer
 /// * function `take_union`: parameter `n`: `num` is only usable behind a pointer
 /// * function `precise`: return type: 128-bit integers (or `long double`) aren't supported
-/// * function `logf_`: variadic; call it with `library().function(..)?.dyn_call(fil)`
 /// * function `with_vfn`: parameter `f`: `vfn`: variadic function pointer
 #[allow(
     non_camel_case_types,
@@ -65,6 +64,7 @@ pub mod edge_ffi {
             fn take_flags_ptr(f: Ptr<flags>);
             fn take_holder_ptr(h: Ptr<holder>);
             fn take_holder_t_ptr(h: Ptr);
+            fn logf_(fmt: Ptr<c_char>, ...) -> c_int;
             fn fine(o: ok, n: Ptr<num>) -> c_int;
             fn split(s: str_<'static>, count: Ptr<c_int>) -> Ptr<str_<'static>>;
             fn walk(root: Ptr<node_t<'static>>, f: cb, user: Ptr);

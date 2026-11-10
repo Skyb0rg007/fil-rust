@@ -11,13 +11,13 @@
 //! | `void *` | `Ptr` (`Ptr<Opaque>`) |
 //! | `typedef R (*f)(A...)` | `type f = fn(A...) -> R`, usable with `Callback<f>` |
 //! | function pointer field | `FilFn<'f, fn(A...) -> R>` |
-//! | functions, `extern` globals | one [`foreign!`] interface struct |
+//! | functions, `extern` globals | one [`foreign!`] interface struct; a variadic function's method returns a `VarCall` |
 //! | `#define`s, enum constants, typedefs | constants and type aliases, as bindgen emits them |
 //!
 //! Items fil-rust can't express are left out, with a comment in the output
-//! saying why (see [`Bindings::skipped`]): variadic functions (call them with
-//! `DynCall` instead), bitfields, unions and flexible array members by value,
-//! and 128-bit or `long double` values.
+//! saying why (see [`Bindings::skipped`]): variadic function pointers,
+//! bitfields, unions and flexible array members by value, and 128-bit or
+//! `long double` values.
 //!
 //! In a build script:
 //!
@@ -421,14 +421,6 @@ fn rewrite(raw: &str, header: &str, interface: &str, module: &str) -> Result<Bin
     }
     for f in &functions {
         let name = f.sig.ident.to_string();
-        if f.sig.variadic.is_some() {
-            skip(
-                &mut out,
-                &mut skipped,
-                format!("function `{name}`: variadic; call it with `library().function(..)?.dyn_call(fil)`"),
-            );
-            continue;
-        }
         match rw.map_function(f) {
             Ok(entry) => entries.push(entry),
             Err(why) => skip(&mut out, &mut skipped, format!("function `{name}`: {why}")),
@@ -554,6 +546,10 @@ impl Rewriter {
             }
         };
         let doc = f.attrs.iter().filter(|a| a.path().is_ident("doc"));
+        if f.sig.variadic.is_some() {
+            // `foreign!` makes it a method returning a `VarCall`.
+            return Ok(quote!(#(#doc)* fn #ident(#(#args,)* ...) #ret;));
+        }
         Ok(quote!(#(#doc)* fn #ident(#(#args),*) #ret;))
     }
 

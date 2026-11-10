@@ -702,3 +702,80 @@ impl<'a, 'f> DynCall<'a, 'f> {
     }
 }
 
+
+/// A value a variadic function can take, passed as C passes it after the
+/// default argument promotions: integers narrower than `int` as `int`, and
+/// `float` as `double`. (A variadic callee reads an unpromoted `float` as some
+/// other `double`.)
+pub trait VarArg<'f> {
+    #[doc(hidden)]
+    fn promoted<'a>(self, call: DynCall<'a, 'f>) -> DynCall<'a, 'f>;
+}
+
+macro_rules! var_arg {
+    ($as:ty: $($t:ty),*) => {$(
+        impl<'f> VarArg<'f> for $t {
+            fn promoted<'a>(self, call: DynCall<'a, 'f>) -> DynCall<'a, 'f> {
+                call.arg(self as $as)
+            }
+        }
+    )*};
+}
+
+var_arg!(i32: i8, i16, u8, u16, i32);
+var_arg!(u32: u32);
+var_arg!(i64: i64);
+var_arg!(u64: u64);
+var_arg!(isize: isize);
+var_arg!(usize: usize);
+var_arg!(f64: f32, f64);
+
+impl<'f> VarArg<'f> for bool {
+    fn promoted<'a>(self, call: DynCall<'a, 'f>) -> DynCall<'a, 'f> {
+        call.arg(self as i32)
+    }
+}
+
+impl<'f, T: ?Sized> VarArg<'f> for FilPtr<'f, T> {
+    fn promoted<'a>(self, call: DynCall<'a, 'f>) -> DynCall<'a, 'f> {
+        call.arg(self)
+    }
+}
+
+impl<'f, S> VarArg<'f> for FilFn<'f, S> {
+    fn promoted<'a>(self, call: DynCall<'a, 'f>) -> DynCall<'a, 'f> {
+        call.arg(self)
+    }
+}
+
+/// A call to a variadic function whose fixed arguments are in, returning an
+/// `R`: what [`foreign!`](crate::foreign) makes for a `fn f(a: A, ...) -> R`
+/// declaration. Each [`arg`](Self::arg) is promoted as C would promote it.
+pub struct VarCall<'a, 'f, R> {
+    call: DynCall<'a, 'f>,
+    _ret: PhantomData<fn() -> R>,
+}
+
+impl<'a, 'f, R: FilType> VarCall<'a, 'f, R> {
+    /// Continues `call`, which has the fixed arguments, as a call returning
+    /// an `R`.
+    pub fn new(call: DynCall<'a, 'f>) -> Self {
+        VarCall { call, _ret: PhantomData }
+    }
+
+    /// Adds a variable argument, after the default promotions.
+    pub fn arg(self, value: impl VarArg<'f>) -> Self {
+        VarCall { call: value.promoted(self.call), _ret: PhantomData }
+    }
+
+    /// Adds a variable argument of a [`FilType`] as it is (for example a
+    /// struct by value).
+    pub fn arg_value<T: FilType>(self, value: &T::Value<'f>) -> Self {
+        VarCall { call: self.call.arg_value::<T>(value), _ret: PhantomData }
+    }
+
+    /// Performs the call.
+    pub fn call(self) -> Result<R::Value<'f>> {
+        self.call.call::<R>()
+    }
+}

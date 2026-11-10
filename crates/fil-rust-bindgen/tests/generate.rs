@@ -25,7 +25,7 @@ fn golden(name: &str, builder: impl FnOnce(Builder) -> Builder) -> fil_rust_bind
 #[test]
 fn api_bindings_are_up_to_date() {
     let b = golden("api", |b| b.interface_name("Api"));
-    assert_eq!(b.skipped().len(), 1, "{:?}", b.skipped());
+    assert!(b.skipped().is_empty(), "{:?}", b.skipped());
 }
 
 fn skipped(b: &fil_rust_bindgen::Bindings, needle: &str) -> bool {
@@ -43,7 +43,6 @@ fn unrepresentable_items_are_left_out_with_a_reason() {
     assert!(skipped(&b, "function `take_flags`: parameter `f`"));
     assert!(skipped(&b, "function `take_union`"));
     assert!(skipped(&b, "function `precise`: return type: 128-bit"));
-    assert!(skipped(&b, "function `logf_`: variadic"));
     assert!(skipped(&b, "typedef `vfn`: variadic function pointer"));
     assert!(skipped(&b, "function `with_vfn`"));
     // Pointers to them are still fine.
@@ -55,8 +54,10 @@ fn unrepresentable_items_are_left_out_with_a_reason() {
     assert!(code.contains("fn take_holder_t_ptr(h: Ptr);"), "{code}");
     assert!(code.contains("pub enum num {}"));
     assert!(code.contains("fn fine(o: ok, n: Ptr<num>) -> c_int;"));
+    // A variadic function is in, as `foreign!` takes it.
+    assert!(code.contains("fn logf_(fmt: Ptr<c_char>, ...) -> c_int;"), "{code}");
     // And the skipped items are listed in the module docs.
-    assert!(code.contains("/// * function `logf_`: variadic"));
+    assert!(code.contains("/// * typedef `vfn`: variadic function pointer"));
 }
 
 #[test]
